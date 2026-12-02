@@ -59,12 +59,26 @@ func (leth *LightEthereum) stateAtTransaction(ctx context.Context, block *types.
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(leth.blockchain.Config(), block.Number())
 	for idx, tx := range block.Transactions() {
-		// Assemble the transaction call message and return if the requested offset
-		msg, _ := tx.AsMessage(signer)
-		txContext := core.NewEVMTxContext(msg)
-		context := core.NewEVMBlockContext(block.Header(), leth.blockchain, nil)
 		statedb.Prepare(tx.Hash(), block.Hash(), idx)
 		privateStateDb.Prepare(tx.Hash(), block.Hash(), idx)
+		if tx.Type() == types.BundleTxType {
+			if idx == txIndex {
+				return nil, vm.BlockContext{}, nil, nil, nil, core.ErrBundleTrace
+			}
+			var usedGas uint64
+			if _, _, err := core.ApplyTransaction(leth.blockchain.Config(), leth.blockchain, nil, new(core.GasPool).AddGas(tx.Gas()),
+				statedb, nil, block.Header(), tx, &usedGas, vm.Config{}, false, private, false); err != nil {
+				return nil, vm.BlockContext{}, nil, nil, nil, fmt.Errorf("transaction %#x failed: %w", tx.Hash(), err)
+			}
+			continue
+		}
+		// Assemble the transaction call message and return if the requested offset
+		msg, err := tx.AsMessage(signer)
+		if err != nil {
+			return nil, vm.BlockContext{}, nil, nil, nil, err
+		}
+		txContext := core.NewEVMTxContext(msg)
+		context := core.NewEVMBlockContext(block.Header(), leth.blockchain, nil)
 		if idx == txIndex {
 			return msg, context, statedb, statedb, nil, nil
 		}

@@ -49,6 +49,9 @@ func MakeSigner(config *params.ChainConfig, blockNumber *big.Int) Signer {
 	default:
 		signer = FrontierSigner{}
 	}
+	if config.IsBundleTx(blockNumber) {
+		return bundleSigner{signer}
+	}
 	return signer
 }
 
@@ -61,6 +64,9 @@ func MakeSigner(config *params.ChainConfig, blockNumber *big.Int) Signer {
 // have the current block number available, use MakeSigner instead.
 func LatestSigner(config *params.ChainConfig) Signer {
 	if config.ChainID != nil {
+		if config.BundleTxBlock != nil {
+			return LatestSignerForChainID(config.ChainID)
+		}
 		if config.BerlinBlock != nil || config.YoloV3Block != nil {
 			return NewEIP2930Signer(config.ChainID)
 		}
@@ -82,7 +88,7 @@ func LatestSignerForChainID(chainID *big.Int) Signer {
 	if chainID == nil {
 		return HomesteadSigner{}
 	}
-	return NewEIP2930Signer(chainID)
+	return bundleSigner{NewEIP2930Signer(chainID)}
 }
 
 // SignTx signs the transaction using the given signer and private key.
@@ -163,6 +169,52 @@ type Signer interface {
 
 	// Equal returns true if the given signer is the same as the receiver.
 	Equal(Signer) bool
+}
+
+type bundleSigner struct{ Signer }
+
+func (s bundleSigner) Equal(other Signer) bool {
+	b, ok := other.(bundleSigner)
+	return ok && s.Signer.Equal(b.Signer)
+}
+
+func (s bundleSigner) Sender(tx *Transaction) (common.Address, error) {
+	if tx.Type() != BundleTxType {
+		return s.Signer.Sender(tx)
+	}
+	if s.ChainID() == nil || tx.ChainId().Sign() <= 0 || tx.ChainId().Cmp(s.ChainID()) != 0 {
+		return common.Address{}, ErrInvalidChainId
+	}
+	v, r, sigS := tx.RawSignatureValues()
+	if v.Sign() < 0 || v.BitLen() > 1 {
+		return common.Address{}, ErrInvalidSig
+	}
+	v.Add(v, big.NewInt(27))
+	return recoverPlain(s.Hash(tx), r, sigS, v, true)
+}
+
+func (s bundleSigner) SignatureValues(tx *Transaction, sig []byte) (r, sigS, v *big.Int, err error) {
+	if tx.Type() != BundleTxType {
+		return s.Signer.SignatureValues(tx, sig)
+	}
+	id := tx.ChainId()
+	if s.ChainID() == nil || s.ChainID().Sign() <= 0 || (id.Sign() != 0 && id.Cmp(s.ChainID()) != 0) {
+		return nil, nil, nil, ErrInvalidChainId
+	}
+	if len(sig) != crypto.SignatureLength || sig[64] > 1 {
+		return nil, nil, nil, ErrInvalidSig
+	}
+	r, sigS, _ = decodeSignature(sig)
+	return r, sigS, new(big.Int).SetUint64(uint64(sig[64])), nil
+}
+
+func (s bundleSigner) Hash(tx *Transaction) common.Hash {
+	if bundle, ok := tx.inner.(*BundleTx); ok {
+		return prefixedRlpHash(BundleTxType, []interface{}{
+			s.ChainID(), bundle.Nonce, bundle.Gas, bundle.Transactions,
+		})
+	}
+	return s.Signer.Hash(tx)
 }
 
 type eip2930Signer struct{ EIP155Signer }

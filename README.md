@@ -33,6 +33,8 @@ The above diagram is very high-level overview of component architecture used by 
 ## Quickstart
 The easiest way to get started is to use * [quorum-dev-quickstart](https://consensys.net/docs/goquorum/en/latest/tutorials/quorum-dev-quickstart/using-the-quickstart/) - a command line tool that allows users to set up a development GoQuorum network on their local machine in less than *2 minutes*.
 
+[Атомарные транзакции BundleTx](docs/bundle-transactions.md) — активация в сети GoQuorum, формат конверта, пример отправки на Go и описание изменений в коде.
+
 ## GoQuorum Projects
 
 Check out some of the interesting projects we are actively working on:

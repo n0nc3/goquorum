@@ -17,7 +17,9 @@
 package raft
 
 import (
+	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -296,13 +298,13 @@ func (minter *minter) createWork() *work {
 	}
 }
 
-func (minter *minter) getTransactions() *types.TransactionsByPriceAndNonce {
+func (minter *minter) getTransactions(number *big.Int) *types.TransactionsByPriceAndNonce {
 	allAddrTxes, err := minter.eth.TxPool().Pending()
 	if err != nil { // TODO: handle
 		panic(err)
 	}
 	addrTxes := minter.speculativeChain.withoutProposedTxes(allAddrTxes)
-	signer := types.MakeSigner(minter.chain.Config(), minter.chain.CurrentBlock().Number())
+	signer := types.MakeSigner(minter.chain.Config(), number)
 	return types.NewTransactionsByPriceAndNonce(signer, addrTxes)
 }
 
@@ -326,9 +328,13 @@ func (minter *minter) mintNewBlock() {
 	defer minter.mu.Unlock()
 
 	work := minter.createWork()
-	transactions := minter.getTransactions()
+	transactions := minter.getTransactions(work.header.Number)
 
-	committedTxes, publicReceipts, _, logs := work.commitTransactions(transactions, minter.chain)
+	committedTxes, publicReceipts, _, logs, err := work.commitTransactions(transactions, minter.chain)
+	if err != nil {
+		log.Error("Block minting aborted", "err", err)
+		return
+	}
 	txCount := len(committedTxes)
 
 	if txCount == 0 {
@@ -376,7 +382,7 @@ func (minter *minter) mintNewBlock() {
 	log.Info("🔨  Mined block", "number", block.Number(), "hash", fmt.Sprintf("%x", block.Hash().Bytes()[:4]), "elapsed", elapsed)
 }
 
-func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc *core.BlockChain) (types.Transactions, types.Receipts, types.Receipts, []*types.Log) {
+func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc *core.BlockChain) (types.Transactions, types.Receipts, types.Receipts, []*types.Log, error) {
 	var allLogs []*types.Log
 	var committedTxes types.Transactions
 	var publicReceipts types.Receipts
@@ -396,8 +402,12 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 
 		publicReceipt, privateReceipt, err := env.commitTransaction(tx, bc, gp)
 		switch {
+		case errors.Is(err, core.ErrBundleProcessing):
+			return nil, nil, nil, nil, err
+		case errors.Is(err, core.ErrNonceTooLow):
+			txes.Shift()
 		case err != nil:
-			log.Info("TX failed, will be removed", "hash", tx.Hash(), "err", err)
+			log.Info("TX skipped", "hash", tx.Hash(), "err", err)
 			txes.Pop() // skip rest of txes from this account
 		default:
 			txCount++
@@ -415,10 +425,13 @@ func (env *work) commitTransactions(txes *types.TransactionsByPriceAndNonce, bc 
 		}
 	}
 
-	return committedTxes, publicReceipts, privateReceipts, allLogs
+	return committedTxes, publicReceipts, privateReceipts, allLogs, nil
 }
 
 func (env *work) commitTransaction(tx *types.Transaction, bc *core.BlockChain, gp *core.GasPool) (*types.Receipt, *types.Receipt, error) {
+	if tx.Type() == types.BundleTxType {
+		return core.ApplyTransaction(env.config, bc, nil, gp, env.publicState, nil, env.header, tx, &env.header.GasUsed, vm.Config{}, false, nil, false)
+	}
 	publicSnapshot := env.publicState.Snapshot()
 	privateSnapshot := env.privateState.Snapshot()
 

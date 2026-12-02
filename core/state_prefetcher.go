@@ -70,6 +70,12 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, p
 			return
 		}
 
+		// Bundle execution requires transactional finalization and state copying.
+		// Leave the rest of this speculative pass to the block processor.
+		if tx.Type() == types.BundleTxType {
+			return
+		}
+
 		// Quorum
 		if tx.IsPrivate() && privateStateRepo.IsMPS() {
 			p.prefetchMpsTransaction(block, tx, i, statedb.Copy(), privateStateRepo, cfg, interrupt)

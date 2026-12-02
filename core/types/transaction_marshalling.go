@@ -44,8 +44,16 @@ type txJSON struct {
 	ChainID    *hexutil.Big `json:"chainId,omitempty"`
 	AccessList *AccessList  `json:"accessList,omitempty"`
 
+	// Bundle transaction fields:
+	Transactions []bundleTxItemJSON `json:"transactions,omitempty"`
+
 	// Only used for encoding:
 	Hash common.Hash `json:"hash"`
+}
+
+type bundleTxItemJSON struct {
+	Flags *hexutil.Uint64 `json:"flags"`
+	Tx    json.RawMessage `json:"transaction"`
 }
 
 // MarshalJSON marshals as JSON with a hash.
@@ -79,6 +87,26 @@ func (t *Transaction) MarshalJSON() ([]byte, error) {
 		enc.V = (*hexutil.Big)(tx.V)
 		enc.R = (*hexutil.Big)(tx.R)
 		enc.S = (*hexutil.Big)(tx.S)
+	case *BundleTx:
+		enc.ChainID = (*hexutil.Big)(tx.ChainID)
+		enc.Nonce = (*hexutil.Uint64)(&tx.Nonce)
+		enc.Gas = (*hexutil.Uint64)(&tx.Gas)
+		enc.GasPrice = (*hexutil.Big)(t.GasPrice())
+		enc.Value = (*hexutil.Big)(t.Value())
+		data := hexutil.Bytes(nil)
+		enc.Data = &data
+		enc.V = (*hexutil.Big)(tx.V)
+		enc.R = (*hexutil.Big)(tx.R)
+		enc.S = (*hexutil.Big)(tx.S)
+		enc.Transactions = make([]bundleTxItemJSON, len(tx.Transactions))
+		for i := range tx.Transactions {
+			item := &tx.Transactions[i]
+			raw, err := json.Marshal(item.Tx)
+			if err != nil {
+				return nil, err
+			}
+			enc.Transactions[i] = bundleTxItemJSON{Flags: (*hexutil.Uint64)(&item.Flags), Tx: raw}
+		}
 	}
 	return json.Marshal(&enc)
 }
@@ -190,6 +218,51 @@ func (t *Transaction) UnmarshalJSON(input []byte) error {
 				return err
 			}
 		}
+
+	case BundleTxType:
+		if dec.ChainID == nil || dec.Nonce == nil || dec.Gas == nil || dec.V == nil || dec.R == nil || dec.S == nil {
+			return ErrInvalidBundlePayload
+		}
+		if dec.To != nil || (dec.GasPrice != nil && (*big.Int)(dec.GasPrice).Sign() != 0) ||
+			(dec.Value != nil && (*big.Int)(dec.Value).Sign() != 0) ||
+			(dec.Data != nil && len(*dec.Data) != 0) || dec.AccessList != nil ||
+			len(dec.Transactions) == 0 || len(dec.Transactions) > MaxBundleTransactions {
+			return ErrInvalidBundlePayload
+		}
+		bundle := &BundleTx{
+			ChainID: (*big.Int)(dec.ChainID), Nonce: uint64(*dec.Nonce), Gas: uint64(*dec.Gas),
+			V: (*big.Int)(dec.V), R: (*big.Int)(dec.R), S: (*big.Int)(dec.S),
+			Transactions: make([]BundleTxItem, len(dec.Transactions)),
+		}
+		if bundle.V.Sign() != 0 || bundle.R.Sign() != 0 || bundle.S.Sign() != 0 {
+			if err := sanityCheckSignature(bundle.V, bundle.R, bundle.S, false); err != nil {
+				return err
+			}
+		}
+		for i, item := range dec.Transactions {
+			if item.Flags == nil {
+				return ErrInvalidBundlePayload
+			}
+			var header *struct{ Type hexutil.Uint64 }
+			if err := json.Unmarshal(item.Tx, &header); err != nil {
+				return err
+			}
+			if header == nil || (header.Type != LegacyTxType && header.Type != AccessListTxType) {
+				return ErrInvalidBundlePayload
+			}
+			tx := new(Transaction)
+			if err := json.Unmarshal(item.Tx, tx); err != nil {
+				return err
+			}
+			bundle.Transactions[i] = BundleTxItem{Flags: uint64(*item.Flags), Tx: tx}
+		}
+		candidate := new(Transaction)
+		candidate.setDecoded(bundle, 0)
+		if size := candidate.Size(); size == 0 || size > MaxBundleTxSize {
+			return ErrInvalidBundlePayload
+		}
+		t.setDecoded(bundle, int(candidate.Size()))
+		return nil
 
 	default:
 		return ErrTxTypeNotSupported

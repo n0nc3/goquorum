@@ -151,6 +151,7 @@ func (s *stateObject) EncodeRLP(w io.Writer) error {
 func (s *stateObject) setError(err error) {
 	if s.dbErr == nil {
 		s.dbErr = err
+		s.db.setError(err)
 	}
 }
 
@@ -183,7 +184,7 @@ func (s *stateObject) getTrie(db Database) Trie {
 			s.trie, err = db.OpenStorageTrie(s.addrHash, s.data.Root)
 			if err != nil {
 				s.trie, _ = db.OpenStorageTrie(s.addrHash, common.Hash{})
-				s.setError(fmt.Errorf("can't create storage trie: %v", err))
+				s.setError(fmt.Errorf("can't create storage trie: %w", err))
 			}
 		}
 	}
@@ -493,6 +494,7 @@ func (s *stateObject) deepCopy(db *StateDB) *stateObject {
 		stateObject.trie = db.db.CopyTrie(s.trie)
 	}
 	stateObject.code = s.code
+	stateObject.dbErr = s.dbErr
 	stateObject.dirtyStorage = s.dirtyStorage.Copy()
 	stateObject.originStorage = s.originStorage.Copy()
 	stateObject.pendingStorage = s.pendingStorage.Copy()
@@ -525,7 +527,7 @@ func (s *stateObject) Code(db Database) []byte {
 	}
 	code, err := db.ContractCode(s.addrHash, common.BytesToHash(s.CodeHash()))
 	if err != nil {
-		s.setError(fmt.Errorf("can't load code hash %x: %v", s.CodeHash(), err))
+		s.setError(fmt.Errorf("can't load code hash %x: %w", s.CodeHash(), err))
 	}
 	s.code = code
 	return code
@@ -543,7 +545,7 @@ func (s *stateObject) CodeSize(db Database) int {
 	}
 	size, err := db.ContractCodeSize(s.addrHash, common.BytesToHash(s.CodeHash()))
 	if err != nil {
-		s.setError(fmt.Errorf("can't load code size %x: %v", s.CodeHash(), err))
+		s.setError(fmt.Errorf("can't load code size %x: %w", s.CodeHash(), err))
 	}
 	return size
 }

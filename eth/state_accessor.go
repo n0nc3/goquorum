@@ -194,11 +194,27 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(eth.blockchain.Config(), block.Number())
 	for idx, tx := range block.Transactions() {
+		statedb.Prepare(tx.Hash(), block.Hash(), idx)
+		privateStateDb.Prepare(tx.Hash(), block.Hash(), idx)
+		if tx.Type() == types.BundleTxType {
+			if idx == txIndex {
+				return nil, vm.BlockContext{}, nil, nil, nil, core.ErrBundleTrace
+			}
+			var usedGas uint64
+			if _, _, err := core.ApplyTransaction(eth.blockchain.Config(), eth.blockchain, nil, new(core.GasPool).AddGas(tx.Gas()),
+				statedb, nil, block.Header(), tx, &usedGas, vm.Config{}, false, privateStateRepo, false); err != nil {
+				return nil, vm.BlockContext{}, nil, nil, nil, fmt.Errorf("transaction %#x failed: %w", tx.Hash(), err)
+			}
+			continue
+		}
 		// Quorum
 		privateStateDbToUse := core.PrivateStateDBForTxn(eth.blockchain.Config().IsQuorum, tx, statedb, privateStateDb)
 		// End Quorum
 		// Assemble the transaction call message and return if the requested offset
-		msg, _ := tx.AsMessage(signer)
+		msg, err := tx.AsMessage(signer)
+		if err != nil {
+			return nil, vm.BlockContext{}, nil, nil, nil, err
+		}
 		msg = eth.clearMessageDataIfNonParty(msg, psm) // Quorum
 		txContext := core.NewEVMTxContext(msg)
 		context := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)

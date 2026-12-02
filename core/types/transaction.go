@@ -69,7 +69,7 @@ func NewTx(inner TxData) *Transaction {
 
 // TxData is the underlying data of a transaction.
 //
-// This is implemented by LegacyTx and AccessListTx.
+// This is implemented by LegacyTx, AccessListTx and BundleTx.
 type TxData interface {
 	txType() byte // returns the type ID
 	copy() TxData // creates a deep copy and initializes all fields
@@ -178,6 +178,8 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 		return nil, errEmptyTypedTx
 	}
 	switch b[0] {
+	case BundleTxType:
+		return decodeBundleTx(b[1:])
 	case AccessListTxType:
 		var inner AccessListTx
 		err := rlp.DecodeBytes(b[1:], &inner)
@@ -189,8 +191,7 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 
 // setDecoded sets the inner transaction and size after decoding.
 func (tx *Transaction) setDecoded(inner TxData, size int) {
-	tx.inner = inner
-	tx.time = time.Now()
+	*tx = Transaction{inner: inner, time: time.Now()}
 	if size > 0 {
 		tx.size.Store(common.StorageSize(size))
 	}
@@ -329,7 +330,12 @@ func (tx *Transaction) Size() common.StorageSize {
 		return size.(common.StorageSize)
 	}
 	c := writeCounter(0)
-	rlp.Encode(&c, &tx.inner)
+	if tx.Type() == BundleTxType {
+		c = 1 // Typed binary envelope prefix.
+	}
+	if err := rlp.Encode(&c, &tx.inner); err != nil {
+		return 0
+	}
 	tx.size.Store(common.StorageSize(c))
 	return common.StorageSize(c)
 }
@@ -519,6 +525,9 @@ func NewMessage(from common.Address, to *common.Address, nonce uint64, amount *b
 
 // AsMessage returns the transaction as a core.Message.
 func (tx *Transaction) AsMessage(s Signer) (Message, error) {
+	if tx.Type() == BundleTxType {
+		return Message{}, ErrTxTypeNotSupported
+	}
 	msg := Message{
 		nonce:      tx.Nonce(),
 		gasLimit:   tx.Gas(),
@@ -566,7 +575,7 @@ func (tx *Transaction) PrivacyMetadata() *PrivacyMetadata {
 
 // From returns the sender address of the transaction. (Quorum)
 func (tx *Transaction) From() common.Address {
-	if from, err := Sender(NewEIP2930Signer(tx.ChainId()), tx); err == nil {
+	if from, err := Sender(LatestSignerForChainID(tx.ChainId()), tx); err == nil {
 		return from
 	}
 	return common.Address{}
@@ -577,7 +586,7 @@ func (tx *Transaction) String() string {
 	var from, to string
 	v, r, s := tx.RawSignatureValues()
 	if v != nil {
-		if f, err := Sender(NewEIP2930Signer(tx.ChainId()), tx); err != nil {
+		if f, err := Sender(LatestSignerForChainID(tx.ChainId()), tx); err != nil {
 			from = "[invalid sender: invalid sig]"
 		} else {
 			from = fmt.Sprintf("%x", f[:])
@@ -647,7 +656,7 @@ func (m Message) WithEmptyPrivateData(b bool) Message {
 }
 
 func (tx *Transaction) IsPrivate() bool {
-	if tx == nil {
+	if tx == nil || tx.Type() == BundleTxType {
 		return false
 	}
 	v, _, _ := tx.RawSignatureValues()
@@ -666,6 +675,9 @@ func (tx *Transaction) IsPrivate() bool {
  * set the valid v value (37 or 38): This helps minimize changes vs upstream go-ethereum code.
  */
 func (tx *Transaction) SetPrivate() {
+	if tx.Type() == BundleTxType {
+		return
+	}
 	v, _, _ := tx.RawSignatureValues()
 	if tx.IsPrivate() {
 		return

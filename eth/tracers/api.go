@@ -312,6 +312,10 @@ func (api *API) traceChain(ctx context.Context, start, end *types.Block, config 
 				blockCtx := core.NewEVMBlockContext(task.block.Header(), api.chainContext(localctx), nil)
 				// Trace all the transactions contained within
 				for i, tx := range task.block.Transactions() {
+					if tx.Type() == types.BundleTxType {
+						task.results[i] = &txTraceResult{Error: core.ErrBundleTrace.Error()}
+						break
+					}
 					msg, _ := tx.AsMessage(signer)
 					msg = api.clearMessageDataIfNonParty(msg, psm) // Quorum
 					txctx := &txTraceContext{
@@ -555,6 +559,11 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	if block.NumberU64() == 0 {
 		return nil, errors.New("genesis is not traceable")
 	}
+	for _, tx := range block.Transactions() {
+		if tx.Type() == types.BundleTxType {
+			return nil, core.ErrBundleTrace
+		}
+	}
 	parent, err := api.blockByNumberAndHash(ctx, rpc.BlockNumber(block.NumberU64()-1), block.ParentHash())
 	if err != nil {
 		return nil, err
@@ -672,6 +681,11 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 	}
 	if block.NumberU64() == 0 {
 		return nil, errors.New("genesis is not traceable")
+	}
+	for _, tx := range block.Transactions() {
+		if tx.Type() == types.BundleTxType {
+			return nil, core.ErrBundleTrace
+		}
 	}
 	parent, err := api.blockByNumberAndHash(ctx, rpc.BlockNumber(block.NumberU64()-1), block.ParentHash())
 	if err != nil {
@@ -823,6 +837,9 @@ func (api *API) TraceTransaction(ctx context.Context, hash common.Hash, config *
 	}
 	if tx == nil {
 		return nil, fmt.Errorf("transaction %#x not found", hash)
+	}
+	if tx.Type() == types.BundleTxType {
+		return nil, core.ErrBundleTrace
 	}
 	// It shouldn't happen in practice.
 	if blockNumber == 0 {

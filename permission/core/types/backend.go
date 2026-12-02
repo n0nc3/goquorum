@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/params"
+	permission "github.com/ethereum/go-ethereum/permission/core"
 	"github.com/ethereum/go-ethereum/raft"
 )
 
@@ -81,7 +82,7 @@ var (
 
 	ErrNotMasterOrg         = errors.New("Org is not a master org")
 	ErrHostNameNotSupported = errors.New("Hostname not supported in the network")
-	ErrNoPermissionForTxn   = errors.New("account does not have permission for the transaction")
+	ErrNoPermissionForTxn   = permission.ErrNoPermissionForTxn
 )
 
 // backend struct for interfaces

@@ -830,6 +830,16 @@ func (w *worker) updateSnapshot() {
 func (w *worker) commitTransaction(tx *types.Transaction, coinbase common.Address) ([]*types.Log, error) {
 	workerEnv := w.current
 	publicStateDB := workerEnv.state
+	if tx.Type() == types.BundleTxType {
+		publicStateDB.Prepare(tx.Hash(), common.Hash{}, workerEnv.tcount)
+		receipt, _, err := core.ApplyTransaction(w.chainConfig, w.chain, &coinbase, workerEnv.gasPool, publicStateDB, nil, workerEnv.header, tx, &workerEnv.header.GasUsed, *w.chain.GetVMConfig(), false, nil, false)
+		if err != nil {
+			return nil, err
+		}
+		workerEnv.txs = append(workerEnv.txs, tx)
+		workerEnv.receipts = append(workerEnv.receipts, receipt)
+		return receipt.Logs, nil
+	}
 	snap := publicStateDB.Snapshot()
 	privateStateRepo := workerEnv.privateStateRepo
 	txnStart := time.Now()
@@ -931,6 +941,10 @@ func (w *worker) commitTransactions(txs *types.TransactionsByPriceAndNonce, coin
 		// Start executing the transaction
 		logs, err := w.commitTransaction(tx, coinbase)
 		switch {
+		case errors.Is(err, core.ErrBundleProcessing):
+			log.Error("Bundle processing aborted", "hash", tx.Hash(), "err", err)
+			return true
+
 		case errors.Is(err, core.ErrGasLimitReached):
 			// Pop the current out-of-gas transaction without shifting in the next from the account
 			log.Trace("Gas limit exceeded for current block", "sender", from)
@@ -952,7 +966,7 @@ func (w *worker) commitTransactions(txs *types.TransactionsByPriceAndNonce, coin
 			w.current.tcount++
 			txs.Shift()
 
-		case errors.Is(err, core.ErrTxTypeNotSupported):
+		case errors.Is(err, core.ErrInvalidBundle), errors.Is(err, core.ErrTxTypeNotSupported):
 			// Pop the unsupported transaction without shifting in the next from the account
 			log.Trace("Skipping unsupported transaction type", "sender", from, "type", tx.Type())
 			txs.Pop()

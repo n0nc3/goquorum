@@ -696,7 +696,7 @@ func (s *StateDB) getDeletedStateObject(addr common.Address) *stateObject {
 		}
 		enc, err := s.trie.TryGet(addr.Bytes())
 		if err != nil {
-			s.setError(fmt.Errorf("getDeleteStateObject (%x) error: %v", addr.Bytes(), err))
+			s.setError(fmt.Errorf("getDeleteStateObject (%x) error: %w", addr.Bytes(), err))
 			return nil
 		}
 		if len(enc) == 0 {
@@ -704,7 +704,7 @@ func (s *StateDB) getDeletedStateObject(addr common.Address) *stateObject {
 		}
 		data = new(Account)
 		if err := rlp.DecodeBytes(enc, data); err != nil {
-			log.Error("Failed to decode state object", "addr", addr, "err", err)
+			s.setError(fmt.Errorf("decode state object %s: %w", addr, err))
 			return nil
 		}
 	}
@@ -804,6 +804,15 @@ func (db *StateDB) ForEachStorage(addr common.Address, cb func(key, value common
 // Copy creates a deep, independent copy of the state.
 // Snapshots of the copied state cannot be applied to the copy.
 func (s *StateDB) Copy() *StateDB {
+	return s.copy(false)
+}
+
+// CopyForBundle makes an isolated working state starting at a transaction boundary.
+func (s *StateDB) CopyForBundle() *StateDB {
+	return s.copy(true)
+}
+
+func (s *StateDB) copy(forBundle bool) *StateDB {
 	s.journalMutex.Lock()
 	journal := s.journal
 	s.journalMutex.Unlock()
@@ -831,6 +840,8 @@ func (s *StateDB) Copy() *StateDB {
 		hasher:              crypto.NewKeccakState(),
 		// Quorum - Privacy Enhancements
 		accountExtraDataTrie: s.db.CopyTrie(s.accountExtraDataTrie),
+		originalRoot:         s.originalRoot,
+		dbErr:                s.dbErr,
 	}
 
 	s.mutex.Lock()
@@ -846,6 +857,11 @@ func (s *StateDB) Copy() *StateDB {
 			// during a commit (or similar op) is already applied to the copy.
 			state.stateObjects[addr] = object.deepCopy(state)
 
+			if forBundle {
+				// For example, the DAO fork can leave writes before the first
+				// transaction. Finalise those writes with the first inner tx.
+				state.journal.dirties[addr] = 1
+			}
 			state.stateObjectsDirty[addr] = struct{}{}   // Mark the copy dirty to force internal (code/state) commits
 			state.stateObjectsPending[addr] = struct{}{} // Mark the copy pending to force external (account) commits
 		}
@@ -916,6 +932,28 @@ func (s *StateDB) Copy() *StateDB {
 		}
 	}
 	return state
+}
+
+// AcceptBundle adopts the finalized working state of a successful bundle.
+// The caller owns both states and must discard work after this call.
+// Keep the original StateDB identity, locks, and active trie prefetcher.
+func (s *StateDB) AcceptBundle(work *StateDB) {
+	s.trie = work.trie
+	s.accountExtraDataTrie = work.accountExtraDataTrie
+	s.snapDestructs = work.snapDestructs
+	s.snapAccounts = work.snapAccounts
+	s.snapStorage = work.snapStorage
+	s.stateObjects = work.stateObjects
+	for _, obj := range s.stateObjects {
+		obj.db = s
+	}
+	s.stateObjectsPending = work.stateObjectsPending
+	s.stateObjectsDirty = work.stateObjectsDirty
+	s.logs = work.logs
+	s.logSize = work.logSize
+	s.preimages = work.preimages
+	s.accessList = work.accessList
+	s.clearJournalAndRefund()
 }
 
 // Snapshot returns an identifier for the current revision of the state.
@@ -1076,10 +1114,10 @@ func (s *StateDB) Prepare(thash, bhash common.Hash, ti int) {
 func (s *StateDB) clearJournalAndRefund() {
 	defer s.journalMutex.Unlock()
 	s.journalMutex.Lock()
-	if len(s.journal.entries) > 0 {
+	if len(s.journal.entries) > 0 || len(s.journal.dirties) > 0 {
 		s.journal = newJournal()
-		s.refund = 0
 	}
+	s.refund = 0
 	s.validRevisions = s.validRevisions[:0] // Snapshots can be created without journal entires
 }
 

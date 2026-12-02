@@ -1410,6 +1410,13 @@ type RPCTransaction struct {
 	V                *hexutil.Big      `json:"v"`
 	R                *hexutil.Big      `json:"r"`
 	S                *hexutil.Big      `json:"s"`
+	Transactions     []RPCBundleTxItem `json:"transactions,omitempty"`
+}
+
+// RPCBundleTxItem contains the execution flags and signed inner transaction.
+type RPCBundleTxItem struct {
+	Flags hexutil.Uint64  `json:"flags"`
+	Tx    *RPCTransaction `json:"transaction"`
 }
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
@@ -1451,6 +1458,15 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		al := tx.AccessList()
 		result.Accesses = &al
 		result.ChainID = (*hexutil.Big)(tx.ChainId())
+	}
+	if tx.Type() == types.BundleTxType {
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		for _, item := range tx.BundleTransactions() {
+			result.Transactions = append(result.Transactions, RPCBundleTxItem{
+				Flags: hexutil.Uint64(item.Flags),
+				Tx:    newRPCPendingTransaction(item.Tx),
+			})
+		}
 	}
 	return result
 }
@@ -1745,6 +1761,9 @@ func (s *PublicTransactionPoolAPI) GetRawTransactionByHash(ctx context.Context, 
 func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, hash common.Hash) (map[string]interface{}, error) {
 	tx, blockHash, blockNumber, index, err := s.b.GetTransaction(ctx, hash)
 	if err != nil {
+		return nil, nil
+	}
+	if tx == nil {
 		return nil, nil
 	}
 	receipts, err := s.b.GetReceipts(ctx, blockHash)
@@ -2105,7 +2124,10 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction, pr
 	// Print a log with full tx details for manual investigations and interventions
 	// Quorum
 	var signer types.Signer
-	if tx.IsPrivate() {
+	if tx.Type() == types.BundleTxType {
+		next := new(big.Int).Add(b.CurrentBlock().Number(), common.Big1)
+		signer = types.MakeSigner(b.ChainConfig(), next)
+	} else if tx.IsPrivate() {
 		signer = types.QuorumPrivateTxSigner{}
 	} else {
 		signer = types.MakeSigner(b.ChainConfig(), b.CurrentBlock().Number())
@@ -2155,7 +2177,10 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction, pr
 		return common.Hash{}, err
 	}
 
-	if tx.To() == nil {
+	if tx.Type() == types.BundleTxType {
+		log.Info("Submitted bundle transaction", "hash", tx.Hash().Hex(), "from", from, "nonce", tx.Nonce())
+		log.EmitCheckpoint(log.TxCreated, "tx", tx.Hash().Hex())
+	} else if tx.To() == nil {
 		addr := crypto.CreateAddress(from, tx.Nonce())
 		log.Info("Submitted contract creation", "hash", tx.Hash().Hex(), "from", from, "nonce", tx.Nonce(), "contract", addr.Hex(), "value", tx.Value())
 		log.EmitCheckpoint(log.TxCreated, "tx", tx.Hash().Hex(), "to", addr.Hex())
@@ -2356,6 +2381,9 @@ func (s *PublicTransactionPoolAPI) SendRawPrivateTransaction(ctx context.Context
 	if err := tx.UnmarshalBinary(encodedTx); err != nil {
 		return common.Hash{}, err
 	}
+	if tx.Type() == types.BundleTxType {
+		return common.Hash{}, types.ErrTxTypeNotSupported
+	}
 
 	// Quorum
 	if err := args.SetRawTransactionPrivateFrom(ctx, s.b, tx); err != nil {
@@ -2382,6 +2410,9 @@ func (s *PublicTransactionPoolAPI) DistributePrivateTransaction(ctx context.Cont
 	tx := new(types.Transaction)
 	if err := rlp.DecodeBytes(encodedTx, tx); err != nil {
 		return "", err
+	}
+	if tx.Type() == types.BundleTxType {
+		return "", types.ErrTxTypeNotSupported
 	}
 
 	log.Debug("deserialised raw private tx", "hash", tx.Hash())

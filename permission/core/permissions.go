@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"io/ioutil"
 	"math/big"
 	"os"
@@ -132,6 +133,9 @@ func (fbp *FileBasedPermissioning) isNodeDisallowed(nodeName, dataDir string) bo
 	}
 	return false
 }
+
+// ErrNoPermissionForTxn indicates that the account's permission check denied the transaction.
+var ErrNoPermissionForTxn = errors.New("account does not have permission for the transaction")
 
 // function checks for account access to execute the transaction
 func CheckAccountPermission(from common.Address, to *common.Address, value *big.Int, data []byte, gas uint64, gasPrice *big.Int) error {

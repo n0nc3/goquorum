@@ -247,6 +247,7 @@ type TxPool struct {
 	currentState  *state.StateDB // Current state in the blockchain head
 	pendingNonces *txNoncer      // Pending state tracking virtual nonces
 	currentMaxGas uint64         // Current gas limit for transaction caps
+	nextBlock     *big.Int       // Candidate block number for the current state
 
 	locals  *accountSet // Set of local transaction to exempt from eviction rules
 	journal *txJournal  // Journal of local transaction to back up to disk
@@ -543,6 +544,17 @@ func (pool *TxPool) local() map[common.Address]types.Transactions {
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
+	if tx.Type() == types.BundleTxType {
+		bundle, err := validateBundle(pool.chainconfig, pool.nextBlock, tx, true)
+		if err != nil {
+			return err
+		}
+		if tx.Gas() > pool.currentMaxGas {
+			return ErrGasLimit
+		}
+		_, err = bundle.checkNonces(tx, pool.currentState, true)
+		return err
+	}
 	// Accept only legacy transactions until EIP-2718/2930 activates.
 	if !pool.eip2718 && tx.Type() != types.LegacyTxType {
 		return ErrTxTypeNotSupported
@@ -1250,15 +1262,38 @@ func (pool *TxPool) reset(oldHead, newHead *types.Header) {
 	pool.pendingNonces = newTxNoncer(statedb)
 	pool.currentMaxGas = newHead.GasLimit
 
-	// Inject any transactions discarded due to reorgs
+	pool.nextBlock = new(big.Int).Add(newHead.Number, common.Big1)
+	pool.pruneBundles()
+
+	// Inject any transactions discarded due to reorgs.
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
 	senderCacher.recover(pool.signer, reinject)
 	pool.addTxsLocked(reinject, false)
 
-	// Update all fork indicator by next pending block number.
-	next := new(big.Int).Add(newHead.Number, big.NewInt(1))
-	pool.istanbul = pool.chainconfig.IsIstanbul(next)
-	pool.eip2718 = pool.chainconfig.IsBerlin(next)
+	// Update fork indicators for ordinary transactions.
+	pool.istanbul = pool.chainconfig.IsIstanbul(pool.nextBlock)
+	pool.eip2718 = pool.chainconfig.IsBerlin(pool.nextBlock)
+}
+
+// pruneBundles removes envelopes whose nonce dependencies have become stale.
+// A future starting nonce remains eligible for a later candidate block.
+func (pool *TxPool) pruneBundles() {
+	for _, tx := range pool.all.bundleTransactions() {
+		bundle, err := validateBundle(pool.chainconfig, pool.nextBlock, tx, false)
+		if err != nil {
+			if errors.Is(err, ErrInvalidBundle) || errors.Is(err, ErrTxTypeNotSupported) {
+				pool.removeTx(tx.Hash(), true)
+			}
+			continue
+		}
+		if pool.currentState.GetNonce(bundle.sender) > tx.Nonce() {
+			// The ordinary pending and queued cleanup will remove this.
+			continue
+		}
+		if _, err := bundle.checkNonces(tx, pool.currentState, true); errors.Is(err, ErrNonceTooLow) {
+			pool.removeTx(tx.Hash(), true)
+		}
+	}
 }
 
 // promoteExecutables moves transactions that have become processable from the
@@ -1624,6 +1659,7 @@ type txLookup struct {
 	lock    sync.RWMutex
 	locals  map[common.Hash]*types.Transaction
 	remotes map[common.Hash]*types.Transaction
+	bundles map[common.Hash]*types.Transaction
 }
 
 // newTxLookup returns a new txLookup structure.
@@ -1631,6 +1667,7 @@ func newTxLookup() *txLookup {
 	return &txLookup{
 		locals:  make(map[common.Hash]*types.Transaction),
 		remotes: make(map[common.Hash]*types.Transaction),
+		bundles: make(map[common.Hash]*types.Transaction),
 	}
 }
 
@@ -1655,6 +1692,17 @@ func (t *txLookup) Range(f func(hash common.Hash, tx *types.Transaction, local b
 			}
 		}
 	}
+}
+
+func (t *txLookup) bundleTransactions() []*types.Transaction {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+
+	txs := make([]*types.Transaction, 0, len(t.bundles))
+	for _, tx := range t.bundles {
+		txs = append(txs, tx)
+	}
+	return txs
 }
 
 // Get returns a transaction if it exists in the lookup, or nil if not found.
@@ -1724,6 +1772,10 @@ func (t *txLookup) Add(tx *types.Transaction, local bool) {
 	t.slots += numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
 
+	if tx.Type() == types.BundleTxType {
+		t.bundles[tx.Hash()] = tx
+	}
+
 	if local {
 		t.locals[tx.Hash()] = tx
 	} else {
@@ -1749,6 +1801,7 @@ func (t *txLookup) Remove(hash common.Hash) {
 
 	delete(t.locals, hash)
 	delete(t.remotes, hash)
+	delete(t.bundles, hash)
 }
 
 // RemoteToLocals migrates the transactions belongs to the given locals to locals
